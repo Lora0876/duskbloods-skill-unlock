@@ -28,7 +28,7 @@ import threading
 import time
 from pathlib import Path
 
-TOOL_VERSION = '1.3'
+TOOL_VERSION = '1.4'
 REPO = "Lora0876/duskbloods-skill-unlock"
 
 # 原生就有的 12 个血族技（其余 37 个需要装补丁才有数据）
@@ -756,10 +756,6 @@ def do_set(pkg, arts_pair, global_replace=True, verbose=True):
         print("当前技能:", [(v, art_name(v)) for v in cur])
         print("目标技能:", [(v, art_name(v)) for v in targets])
 
-    if targets == cur:
-        print("没有变化")
-        return 0, None
-
     payload = bytearray(payload)
     changed = 0
 
@@ -784,12 +780,11 @@ def do_set(pkg, arts_pair, global_replace=True, verbose=True):
                 return 2
         return 0        # 其它镜像（按旧值→新值兜底）
 
-    # 只改「能确定归属」的位置：
-    #   ① 槽数组 offset / offset+4
-    #   ② 两组记录（每组两条：key 是 -21xxxxxxxx 的负数，值就是技能 id）
-    #      —— key 不是固定值（实测有 -2139094999 和 -2139094967 两种），
-    #         所以按「值 + key 特征」定位，且只认 cur 里那两个技能 id。
-    # 其它地方（尤其 0xD4D60 的「技能库存表」）一律不动。
+    # 只改这几类位置（其余一律不动，尤其别碰 0xD4D60 的技能库存表）：
+    #   ① 槽位数组 offset / offset+4
+    #   ② 带 key 的「技能记录」条目（值本身就是技能 id 的那些）
+    #      —— key 不固定（-2139094999 / -2139094967 都见过），而且记录可能比槽位数组旧，
+    #         所以按「带 key + 值是技能 id」来认，不靠值匹配。
     KEY_MIN, KEY_MAX = -2_200_000_000, -2_000_000_000
 
     def key_before(pos):
@@ -798,35 +793,57 @@ def do_set(pkg, arts_pair, global_replace=True, verbose=True):
         k = struct.unpack_from("<i", payload, pos - 4)[0]
         return k if KEY_MIN <= k <= KEY_MAX else None
 
-    plan = {}
-    for slot in (1, 2):
-        old = cur[slot - 1]
-        new = targets[slot - 1]
-        if old == new:
+    # 收集所有技能记录
+    recs = []                     # [(key, pos, value)]
+    for i in range(0, DATA_LEN, 4):
+        v = struct.unpack_from("<i", payload, i)[0]
+        if not (40_000_000 <= v < 50_000_000):
             continue
-        if not (40_000_000 <= old < 50_000_000):
-            continue                     # 空槽（-1/0）不处理
-        pat = struct.pack("<i", old)
-        for i in range(0, DATA_LEN, 4):
-            if payload[i:i + 4] != pat:
-                continue
-            if i == offset + (slot - 1) * 4:
-                plan[i] = new            # 槽数组本身
-            elif key_before(i) is not None:
-                # 记录条目：只有当两个槽的技能不同、或能靠 key 顺序区分时才改
-                if cur[0] != cur[1]:
-                    plan[i] = new
-                else:
-                    plan.setdefault("_dup", []).append((key_before(i), i, slot))
-    # 两个槽原本是同一个技能：按 key 从小到大区分 1/2 号
-    dup = plan.pop("_dup", [])
-    if dup:
-        dup.sort()
-        for idx, (_k, pos, _slot) in enumerate(dup):
-            if idx < len(dup) // 2:
-                plan[pos] = targets[0]
-            else:
-                plan[pos] = targets[1]
+        k = key_before(i)
+        if k is None:
+            continue
+        recs.append((k, i, v))
+    recs.sort()
+
+    # 认 1 号 / 2 号的记录：
+    #   ① 优先按「值 == 当前槽值」匹配（正常情况，同一条记录在两组里各有一份）
+    #   ② 如果存档已经不一致（记录还是旧的技能），就按 key 分组：
+    #      key 小的那组 = 1 号，下一组 = 2 号（实测 1 号 key 总比 2 号小）
+    rec_sets = {1: [], 2: []}
+    taken = set()
+    for slot in (1, 2):
+        for k, i, v in recs:
+            if v == cur[slot - 1] and i not in taken:
+                rec_sets[slot].append(i)
+                taken.add(i)
+
+    if not rec_sets[1] or not rec_sets[2]:
+        keys = sorted({k for k, _i, _v in recs})
+        groups = {}
+        for k, i, v in recs:
+            groups.setdefault(k, []).append(i)
+        if len(keys) >= 2:
+            rec_sets[1] = groups[keys[0]]
+            rec_sets[2] = groups[keys[1]]
+        elif len(keys) == 1:
+            pos_list = groups[keys[0]]
+            rec_sets[1] = pos_list[:1]
+            rec_sets[2] = pos_list[1:2]
+
+    # 组装改动计划
+    plan = {}
+    mismatch = False
+    for slot in (1, 2):
+        new = targets[slot - 1]
+        pos = offset + (slot - 1) * 4
+        if struct.unpack_from("<i", payload, pos)[0] != new:
+            plan[pos] = new
+        for rpos in rec_sets[slot]:
+            old_rec = struct.unpack_from("<i", payload, rpos)[0]
+            if old_rec != new:
+                plan[rpos] = new
+            if old_rec != cur[slot - 1]:
+                mismatch = True
 
     if plan or targets != cur:
         # 槽位本身一定要写
@@ -841,6 +858,8 @@ def do_set(pkg, arts_pair, global_replace=True, verbose=True):
         print("没有变化")
         return 0, None
 
+    if mismatch and verbose:
+        print("注意：存档里的技能记录和槽位数组不一致（记录是旧的），已按记录一起修正")
     if verbose:
         for slot in (1, 2):
             if cur[slot - 1] != targets[slot - 1]:
@@ -858,10 +877,16 @@ def do_set(pkg, arts_pair, global_replace=True, verbose=True):
         struct.pack_into("<i", payload, pos, plan[pos])
     changed = len(plan)
 
-    # 自检：写回前确认槽位是目标值
+    # 自检：写回前确认槽位和记录都是目标值
     check = tuple(struct.unpack_from("<ii", payload, offset))
     if check != targets:
         raise SystemExit("内部错误：写入后槽位是 %s，期望 %s（已放弃写入，存档未改）" % (check, targets))
+    for slot in (1, 2):
+        for rpos in rec_sets[slot]:
+            got = struct.unpack_from("<i", payload, rpos)[0]
+            if got != targets[slot - 1]:
+                raise SystemExit("内部错误：%d 号记录(0x%X)是 %s，期望 %s（已放弃写入）"
+                                 % (slot, rpos, got, targets[slot - 1]))
 
     bk = make_backup(sv)
     write_payload(sv, payload)
