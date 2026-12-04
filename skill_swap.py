@@ -28,8 +28,16 @@ import threading
 import time
 from pathlib import Path
 
-TOOL_VERSION = '1.2'
+TOOL_VERSION = '1.3'
 REPO = "Lora0876/duskbloods-skill-unlock"
+
+# 原生就有的 12 个血族技（其余 37 个需要装补丁才有数据）
+NATIVE_ARTS = {40000000, 40100000, 40200000, 40600000, 40700000, 40800000,
+               41500000, 41800000, 42600000, 43900000, 44400000, 44600000}
+PATCHED_ARTS = set()
+
+# 打完补丁的 regulation 会明显变大（原版约 490~560 KB，补丁版 1 MB 左右）
+PATCH_MIN_SIZE = 600_000
 RELEASES_URL = "https://github.com/%s/releases" % REPO
 LATEST_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 
@@ -105,6 +113,10 @@ def art_name(v):
 # 技能槽签名：4×110000 + 6×(-1) + a1 + a2 + 4×110000
 SIG_PREFIX = [110000] * 4 + [-1] * 6
 SIG_SUFFIX = [110000] * 4
+# 角色名在存档里的位置（实测：UTF-16、NUL 结尾、前面 4 字节为 0）
+SAVE_NAME_OFF = 0x02271C
+SAVE_NAME_MAX = 16
+
 
 # ---------------------------------------------------------------- 角色名
 _PROFILE_NAME_CACHE = {}
@@ -171,13 +183,82 @@ def read_profile_name(pkg):
     return found
 
 
+def _read_wstr(data, off, maxchars=16):
+    """读 UTF-16LE、NUL 结尾的定长字符串。"""
+    out = []
+    for i in range(maxchars):
+        pos = off + i * 2
+        if pos + 2 > len(data):
+            break
+        cp = struct.unpack_from("<H", data, pos)[0]
+        if cp == 0:
+            break
+        ch = chr(cp)
+        if not ch.isprintable():
+            return None
+        out.append(ch)
+    if not out:
+        return None
+    return "".join(out)
+
+
+def read_save_name(save_path):
+    """从角色存档里读玩家名。
+
+    实测布局（本机 TID 0400D1D02399A000）：
+        0x022714  u32  (?)
+        0x022718  00 00 00 00
+        0x02271C  UTF-16LE 名字 + NUL      ← "hii"
+        0x022724  另一段短字符串 + NUL     （不是名字）
+    找不到固定位置时，就在附近扫「前 4 字节为 0 + NUL 结尾」的 UTF-16 串。
+    """
+    try:
+        data = Path(save_path).read_bytes()
+    except Exception:
+        return None
+    if len(data) < SAVE_NAME_OFF + SAVE_NAME_MAX * 2:
+        return None
+    payload = data[:DATA_LEN]
+
+    name = _read_wstr(payload, SAVE_NAME_OFF, SAVE_NAME_MAX)
+    if name and _looks_like_name(name):
+        return name
+
+    # 兜底：在 0x021800 - 0x024000 扫描
+    lo, hi = 0x021800, min(0x024000, len(payload) - 32)
+    best = None
+    for off in range(lo, hi, 2):
+        if payload[off - 4:off] != b"\x00\x00\x00\x00":
+            continue
+        cand = _read_wstr(payload, off, SAVE_NAME_MAX)
+        if not cand or not _looks_like_name(cand):
+            continue
+        if payload[off + len(cand) * 2: off + len(cand) * 2 + 2] != b"\x00\x00":
+            continue
+        if best is None or len(cand) > len(best):
+            best = cand
+    return best
+
+
+def _looks_like_name(text):
+    if not text or not (1 <= len(text) <= SAVE_NAME_MAX):
+        return False
+    if not all(c.isprintable() for c in text):
+        return False
+    # 至少要有一个字母/数字/汉字，排除纯符号
+    return any(c.isalnum() or "\u4e00" <= c <= "\u9fff" for c in text)
+
+
 def char_display_name(save_path, pkg=None):
-    """角色的显示名：优先存档内名字 -> Switch 档案昵称 -> 角色 userdataXXXX。"""
+    """存档的显示名：优先存档内名字 -> Switch 档案昵称 -> 存档 userdataXXXX。"""
     slot = Path(save_path).name.split("_userdata")[-1]
-    name = read_profile_name(pkg)
+    name = read_save_name(save_path)          # ① 存档里的玩家名（游戏内显示的就是它）
     if name:
         return name
-    return "角色 %s" % slot
+    name = read_profile_name(pkg)             # ② Switch 用户档案昵称
+    if name:
+        return name
+    return "存档 %s" % slot                   # ③ 兜底
 
 HERE = Path(__file__).resolve().parent
 CFG = HERE / "config.json"
@@ -200,29 +281,77 @@ def save_cfg(**kw):
         pass
 
 
+def _newest_save_mtime(pkg):
+    """这个包里最新存档的修改时间（没有存档返回 0）。"""
+    if not pkg:
+        return 0
+    root = Path(pkg) / "local/players/rooms/user"
+    if not root.is_dir():
+        return 0
+    best = 0
+    try:
+        for f in root.glob("*/save/user/save/*/*/*/S______*_userdata0000"):
+            sp = str(f)
+            if "save-backup" in sp or "snap" in sp.lower():
+                continue
+            try:
+                best = max(best, f.stat().st_mtime)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return best
+
+
 def find_package():
-    """找游戏包：训练场工具的探测 -> config -> 常见目录。"""
+    """找游戏包：config -> 训练场工具 -> 常见目录；多个时优先「有存档、存档最新」的那个。"""
     cfg = load_cfg()
-    if cfg.get("cloud_root") and Path(cfg["cloud_root"]).exists():
-        return Path(cfg["cloud_root"])
+    cfg_root = cfg.get("cloud_root")
+    if cfg_root and Path(cfg_root).exists():
+        lazy = Path(cfg_root)
+        if (lazy / "local/players/rooms/user").is_dir():
+            return lazy
+
+    cands = []
     try:  # 复用训练场工具的探测
         sys.path.insert(0, str(HERE / "tools"))
         import paths  # type: ignore
         p = paths.current_cloud()
         if p:
-            save_cfg(cloud_root=str(p))
-            return Path(p)
+            cands.append(Path(p))
     except Exception:
         pass
     for base in (Path.home() / "Downloads", Path.home() / "Desktop", Path.home() / "Documents"):
         try:
             for p in base.glob("Duskbloods*/*"):
                 if (p / "local/players/rooms/user").is_dir():
-                    save_cfg(cloud_root=str(p))
-                    return p
+                    cands.append(p)
         except Exception:
             continue
-    return None
+        try:
+            for p in base.glob("*/Duskbloods*/*"):
+                if (p / "local/players/rooms/user").is_dir():
+                    cands.append(p)
+        except Exception:
+            continue
+
+    seen, uniq = set(), []
+    for p in cands:
+        try:
+            key = str(p.resolve())
+        except Exception:
+            key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(p)
+    if not uniq:
+        return None
+    # 优先有存档的；都有就取存档最新的
+    scored = sorted(uniq, key=lambda p: (_newest_save_mtime(p), str(p)), reverse=True)
+    best = scored[0]
+    save_cfg(cloud_root=str(best))
+    return best
 
 
 def list_char_saves(pkg):
@@ -258,6 +387,159 @@ def list_char_saves(pkg):
         out.append((f, arts))
     out.sort(key=lambda x: (x[0].name, str(x[0])))
     return out
+
+
+def find_regulation(pkg):
+    """找 BCAT 里的 regulation_nt_1_0.bin。"""
+    if not pkg:
+        return None
+    root = Path(pkg) / "local/players/rooms/user"
+    if not root.is_dir():
+        return None
+    hits = list(root.glob("*/nand/system/save/bcat/*/Regulation/regulation_nt_1_0.bin"))
+    if not hits:
+        return None
+    hits.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+    return hits[0]
+
+
+def patch_installed(pkg):
+    """判断技能补丁装了没（看 regulation 大小）。"""
+    reg = find_regulation(pkg)
+    if not reg:
+        return None                      # 找不到文件
+    try:
+        return reg.stat().st_size >= PATCH_MIN_SIZE
+    except Exception:
+        return None
+
+
+def pkg_ok(path):
+    """判断一个目录像不像游戏包。"""
+    if not path:
+        return False
+    d = Path(path)
+    if not d.is_dir():
+        return False
+    if (d / "local/players/rooms/user").is_dir():
+        return True
+    if (d / "DuskbloodsCloud.exe").is_file():
+        return True
+    for name in ("02-启动游戏.cmd", "02-单人模式.cmd"):
+        if (d / name).is_file():
+            return True
+    return False
+
+
+def pkg_label(path):
+    """下拉框里显示的文字：目录名 + 上级目录（用来区分同名的多份副本）。"""
+    d = Path(path)
+    parent = d.parent.name
+    if parent and parent not in ("Downloads", "Desktop", "Documents", Path.home().name):
+        return "%s   （%s）" % (d.name, parent)
+    return d.name
+
+
+def scan_packages(extra=None):
+    """扫描常见位置里的游戏包，返回 [(label, path), ...]。"""
+    roots = [Path.home() / "Downloads", Path.home() / "Desktop", Path.home() / "Documents"]
+    for drive in ("C:/", "D:/", "E:/", "F:/"):
+        d = Path(drive)
+        if d.exists():
+            roots += [d, d / "Games"]
+    found = []
+    seen = set()
+
+    def add(path):
+        try:
+            path = str(Path(path).resolve())
+        except Exception:
+            return
+        if path in seen or not pkg_ok(path):
+            return
+        seen.add(path)
+        found.append((pkg_label(path), path))
+
+    cfg_root = load_cfg().get("cloud_root")
+    if cfg_root:
+        add(cfg_root)
+    if extra:
+        add(extra)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            dirs = list(root.glob("*")) + list(root.glob("*/*")) + list(root.glob("*/*/*"))
+        except Exception:
+            continue
+        for d in dirs:
+            if d.is_dir():
+                add(d)
+    return found
+
+
+def pkg_ok(path):
+    """判断一个目录像不像游戏包。"""
+    if not path:
+        return False
+    d = Path(path)
+    if not d.is_dir():
+        return False
+    if (d / "local/players/rooms/user").is_dir():
+        return True
+    if (d / "DuskbloodsCloud.exe").is_file():
+        return True
+    for name in ("02-启动游戏.cmd", "02-单人模式.cmd"):
+        if (d / name).is_file():
+            return True
+    return False
+
+
+def pkg_label(path):
+    """下拉框里显示的文字：目录名 + 上级目录（用来区分同名的多份副本）。"""
+    d = Path(path)
+    parent = d.parent.name
+    if parent and parent not in ("Downloads", "Desktop", "Documents", Path.home().name):
+        return "%s   （%s）" % (d.name, parent)
+    return d.name
+
+
+def scan_packages(extra=None):
+    """扫描常见位置里的游戏包，返回 [(label, path), ...]。"""
+    roots = [Path.home() / "Downloads", Path.home() / "Desktop", Path.home() / "Documents"]
+    for drive in ("C:/", "D:/", "E:/", "F:/"):
+        d = Path(drive)
+        if d.exists():
+            roots += [d, d / "Games"]
+    found = []
+    seen = set()
+
+    def add(path):
+        try:
+            path = str(Path(path).resolve())
+        except Exception:
+            return
+        if path in seen or not pkg_ok(path):
+            return
+        seen.add(path)
+        found.append((pkg_label(path), path))
+
+    cfg_root = load_cfg().get("cloud_root")
+    if cfg_root:
+        add(cfg_root)
+    if extra:
+        add(extra)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            dirs = list(root.glob("*")) + list(root.glob("*/*")) + list(root.glob("*/*/*"))
+        except Exception:
+            continue
+        for d in dirs:
+            if d.is_dir():
+                add(d)
+    return found
 
 
 def find_save(pkg):
@@ -502,25 +784,49 @@ def do_set(pkg, arts_pair, global_replace=True, verbose=True):
                 return 2
         return 0        # 其它镜像（按旧值→新值兜底）
 
-    plan = {}           # pos -> new value
-    oldvals = {1: cur[0], 2: cur[1]}
+    # 只改「能确定归属」的位置：
+    #   ① 槽数组 offset / offset+4
+    #   ② 两组记录（每组两条：key 是 -21xxxxxxxx 的负数，值就是技能 id）
+    #      —— key 不是固定值（实测有 -2139094999 和 -2139094967 两种），
+    #         所以按「值 + key 特征」定位，且只认 cur 里那两个技能 id。
+    # 其它地方（尤其 0xD4D60 的「技能库存表」）一律不动。
+    KEY_MIN, KEY_MAX = -2_200_000_000, -2_000_000_000
+
+    def key_before(pos):
+        if pos < 4:
+            return None
+        k = struct.unpack_from("<i", payload, pos - 4)[0]
+        return k if KEY_MIN <= k <= KEY_MAX else None
+
+    plan = {}
     for slot in (1, 2):
-        old = oldvals[slot]
-        if old == targets[slot - 1]:
+        old = cur[slot - 1]
+        new = targets[slot - 1]
+        if old == new:
             continue
         if not (40_000_000 <= old < 50_000_000):
-            continue                     # 空槽（-1/0）不做全局替换
+            continue                     # 空槽（-1/0）不处理
         pat = struct.pack("<i", old)
         for i in range(0, DATA_LEN, 4):
             if payload[i:i + 4] != pat:
                 continue
-            s = slot_of(i)
-            if s == slot:
-                plan[i] = targets[slot - 1]
-            elif s == 0:
-                # 兜底：只有"这个旧值只属于一个槽"时才顺带改，避免歧义
+            if i == offset + (slot - 1) * 4:
+                plan[i] = new            # 槽数组本身
+            elif key_before(i) is not None:
+                # 记录条目：只有当两个槽的技能不同、或能靠 key 顺序区分时才改
                 if cur[0] != cur[1]:
-                    plan[i] = targets[slot - 1]
+                    plan[i] = new
+                else:
+                    plan.setdefault("_dup", []).append((key_before(i), i, slot))
+    # 两个槽原本是同一个技能：按 key 从小到大区分 1/2 号
+    dup = plan.pop("_dup", [])
+    if dup:
+        dup.sort()
+        for idx, (_k, pos, _slot) in enumerate(dup):
+            if idx < len(dup) // 2:
+                plan[pos] = targets[0]
+            else:
+                plan[pos] = targets[1]
 
     if plan or targets != cur:
         # 槽位本身一定要写
@@ -659,8 +965,8 @@ def run_gui():
     root = tk.Tk()
     root.title("黄昏血族 · 技能替换")
     root.configure(bg=BG_DEEP)
-    root.geometry("880x680")
-    root.minsize(760, 560)
+    root.geometry("880x560")
+    root.minsize(760, 500)
     try:
         root.tk.call("tk", "scaling", 1.25)
     except Exception:
@@ -750,16 +1056,58 @@ def run_gui():
 
     # ---------------- 状态变量
     pkg_var = tk.StringVar(value=str(find_package() or ""))
+    pkg_label_var = tk.StringVar(value="")
+    pkg_map = {}
     info_var = tk.StringVar(value="")
     char_var = tk.StringVar(value="")
     char_map = {}
     log_text = None
 
     def log(msg):
+        if log_text is None:
+            return
         log_text.configure(state="normal")
         log_text.insert("end", msg + "\n")
         log_text.see("end")
         log_text.configure(state="disabled")
+
+    def fill_pkg_box():
+        """扫描游戏包并填进下拉框，选中当前那个。"""
+        cur = pkg_var.get()
+        items = scan_packages(extra=cur if cur else None)
+        pkg_map.clear()
+        labels = []
+        for lb, path in items:
+            # 同名标签加路径后缀，避免选错
+            label = lb
+            n = 2
+            while label in pkg_map:
+                label = "%s #%d" % (lb, n)
+                n += 1
+            pkg_map[label] = path
+            labels.append(label)
+        pkg_box["values"] = labels
+        pick = None
+        for lb, path in pkg_map.items():
+            if cur and Path(path) == Path(cur):
+                pick = lb
+                break
+        if pick is None and labels:
+            pick = labels[0]
+            pkg_var.set(pkg_map[pick])
+        pkg_label_var.set(pick or "（没找到游戏包，点「浏览…」手动选）")
+        pkg_hint.configure(text="  " + (pkg_map.get(pick, "") or ""))
+        if len(labels) > 1:
+            pkg_hint.configure(text="  " + (pkg_map.get(pick, "") or "") + "    （共 %d 个，可下拉切换）" % len(labels))
+
+    def on_pkg_selected(_evt=None):
+        path = pkg_map.get(pkg_label_var.get())
+        if not path:
+            return
+        pkg_var.set(path)
+        save_cfg(cloud_root=path)
+        pkg_hint.configure(text="  " + path)
+        refresh()
 
     def current_save():
         sel = char_var.get()
@@ -773,6 +1121,8 @@ def run_gui():
         p = pkg_var.get()
         if p:
             save_cfg(cloud_root=p)
+        # 补丁检测
+        _check_patch(Path(p) if p else None)
         char_map.clear()
         char_box["values"] = []
         try:
@@ -811,6 +1161,20 @@ def run_gui():
         for cb in combos:
             cb["values"] = ["（保持不变）"] + vals
 
+    def _check_patch(pkg):
+        """没装补丁就提示：37 个解锁技能会无效。"""
+        state = patch_installed(pkg) if pkg else None
+        cur_text = status_label.cget("text")
+        if state is False:
+            status_label.configure(
+                fg=BLOOD_HI,
+                text="⚠ 没检测到技能补丁：现在只有原生 12 个技能有效 —— "
+                     "请先运行压缩包里的 install.ps1")
+        elif state is None:
+            status_label.configure(fg=WARN, text="⚠ 没找到 regulation（游戏包可能不完整）")
+        elif cur_text.startswith("⚠"):
+            status_label.configure(text="")
+
     def parse_cb(text):
         text = text.strip()
         if not text or text.startswith("（"):
@@ -821,7 +1185,7 @@ def run_gui():
             return None
 
     def do_apply():
-        global_replace = bool(gvar.get())
+        global_replace = False      # 已不再做"全局替换"（会写坏技能库存表）
         arts2 = [parse_cb(cb.get()) for cb in combos]
         if arts2 == [None, None]:
             messagebox.showinfo("技能替换", "你还没选技能。先在上面两个下拉框里挑要设置的技能。")
@@ -853,7 +1217,18 @@ def run_gui():
         except Exception:
             pass
         log("  进游戏去训练场升一次级（或重进训练场）让技能刷新。")
+        result = ""
+        try:
+            payload2, _ = read_payload(sv)
+            _off2, now_arts = detect_arts(payload2)
+            if now_arts:
+                result = "1号=%s   2号=%s" % (art_name(now_arts[0]), art_name(now_arts[1]))
+        except Exception:
+            pass
         refresh()
+        status_label.configure(
+            fg=OK,
+            text="✔ 已应用（%d 处）%s  —— 进游戏升级技能后显示" % (changed, ("　" + result) if result else ""))
 
     def do_apply_launch():
         pkg = pkg_var.get()
@@ -878,6 +1253,7 @@ def run_gui():
             return
         bk = make_backup(sv)
         log("✔ 已备份到：%s" % bk)
+        status_label.configure(fg=OK, text="✔ 已备份存档：%s" % bk.name)
 
     def do_restore():
         sv = current_save()
@@ -911,6 +1287,7 @@ def run_gui():
                 log("✔ 已从 %s 恢复 %d 个文件" % (name, n))
                 win.destroy()
                 refresh()
+                status_label.configure(fg=OK, text="✔ 已恢复 %d 个文件：%s  —— 进游戏升级技能后显示" % (n, name))
             except Exception as e:
                 messagebox.showerror("技能替换", "恢复失败：%s" % e)
 
@@ -966,11 +1343,19 @@ def run_gui():
             messagebox.showinfo("打开链接", "请手动访问：\n%s\n\n(%s)" % (url, exc))
 
     def pick_pkg():
-        d = filedialog.askdirectory(title="选择游戏包目录（含 local/players/rooms/user）")
-        if d:
-            pkg_var.set(d)
-            save_cfg(cloud_root=d)
-            refresh()
+        d = filedialog.askdirectory(title="选择游戏包目录（含 local/players/rooms/user 的那一层）")
+        if not d:
+            return
+        if not pkg_ok(d):
+            messagebox.showwarning(
+                "选择游戏包",
+                "这个文件夹看起来不是游戏包：\n\n%s\n\n"
+                "请选含有 local\\players\\rooms\\user 或 DuskbloodsCloud.exe 的那一层。" % d)
+            return
+        pkg_var.set(d)
+        save_cfg(cloud_root=d)
+        fill_pkg_box()
+        refresh()
 
     # ================= 布局 =================
     # 顶栏
@@ -1002,27 +1387,25 @@ def run_gui():
     inner.pack(fill="x", padx=12, pady=10)
     label(inner, "游戏包", fg=ASH, bg=BG_PANEL, font=("Microsoft YaHei UI", 9)).grid(
         row=0, column=0, sticky="w", padx=(0, 8))
-    pkg_entry = tk.Entry(inner, textvariable=pkg_var, bg=BG_FIELD, fg=BONE,
-                         insertbackground=GOLD, relief="flat", bd=0,
-                         highlightthickness=1, highlightbackground=BORDER,
-                         highlightcolor=GOLD, font=FONT_MONO)
-    pkg_entry.grid(row=0, column=1, sticky="we", ipady=5)
+    pkg_box = ttk.Combobox(inner, textvariable=pkg_label_var, state="readonly",
+                           font=("Microsoft YaHei UI", 9))
+    pkg_box.grid(row=0, column=1, sticky="we", ipady=3)
     inner.columnconfigure(1, weight=1)
     button(inner, "浏览…", pick_pkg).grid(row=0, column=2, padx=(8, 4))
-    button(inner, "重新检测", refresh, kind="ghost").grid(row=0, column=3)
+    button(inner, "重新检测", lambda: (fill_pkg_box(), refresh()), kind="ghost").grid(
+        row=0, column=3)
+    pkg_hint = label(card1, "", fg=ASH, bg=BG_PANEL, font=("Consolas", 8), anchor="w")
+    pkg_hint.pack(fill="x", padx=14, pady=(0, 8))
 
     # 存档位
     card2 = panel(root)
     card2.pack(fill="x", padx=16, pady=6)
     inner2 = tk.Frame(card2, bg=BG_PANEL)
     inner2.pack(fill="x", padx=12, pady=10)
-    label(inner2, "角色", fg=ASH, bg=BG_PANEL, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 8))
+    label(inner2, "存档", fg=ASH, bg=BG_PANEL, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 8))
     char_box = ttk.Combobox(inner2, textvariable=char_var, width=58, state="readonly")
     char_box.pack(side="left", fill="x", expand=True)
     button(inner2, "刷新", refresh, kind="ghost").pack(side="left", padx=(8, 0))
-    info_lbl = tk.Label(card2, textvariable=info_var, justify="left", anchor="w",
-                        bg=BG_PANEL, fg=OK, font=FONT_MONO, wraplength=820)
-    info_lbl.pack(fill="x", padx=12, pady=(0, 8))
 
     # 技能选择
     card3 = panel(root)
@@ -1044,12 +1427,7 @@ def run_gui():
         combos.append(cb)
     grid.columnconfigure(2, weight=1)
 
-    gvar = tk.IntVar(value=1)
-    chk = tk.Checkbutton(card3, text="同时替换存档里其他相同记录（推荐，已实测稳定）",
-                         variable=gvar, bg=BG_PANEL, fg=BONE, selectcolor=BG_FIELD,
-                         activebackground=BG_PANEL, activeforeground=GOLD,
-                         highlightthickness=0, bd=0, font=FONT_UI)
-    chk.pack(anchor="w", padx=12, pady=(0, 10))
+    gvar = tk.IntVar(value=0)   # 保留变量占位（全局替换已移除）
 
     # 按钮行
     btns = tk.Frame(root, bg=BG_DEEP)
@@ -1059,31 +1437,22 @@ def run_gui():
     button(btns, "备份存档", do_backup, kind="ghost").pack(side="left", padx=(8, 0))
     button(btns, "恢复备份…", do_restore, kind="ghost").pack(side="left", padx=8)
 
-    # 日志
-    logf = panel(root)
-    logf.pack(fill="both", expand=True, padx=16, pady=(0, 14))
-    label(logf, "日志 / 说明", fg=GOLD, bg=BG_PANEL, font=FONT_UI_B).pack(
-        anchor="w", padx=12, pady=(10, 4))
-    text_wrap = tk.Frame(logf, bg=BG_PANEL)
-    text_wrap.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-    sb = ttk.Scrollbar(text_wrap, orient="vertical")
-    sb.pack(side="right", fill="y")
-    log_text = tk.Text(text_wrap, height=9, state="disabled", font=FONT_MONO,
-                       bg=BG_FIELD, fg=BONE, insertbackground=GOLD, bd=0,
-                       highlightthickness=1, highlightbackground=BORDER,
-                       selectbackground=BLOOD, yscrollcommand=sb.set, wrap="word")
-    log_text.pack(side="left", fill="both", expand=True)
-    sb.configure(command=log_text.yview)
-    log_text.tag_configure("gold", foreground=GOLD)
-    log_text.tag_configure("ash", foreground=ASH)
+    # 底部提示
+    hint = panel(root)
+    hint.pack(fill="x", padx=16, pady=(2, 14))
+    hrow = tk.Frame(hint, bg=BG_PANEL)
+    hrow.pack(fill="x", padx=12, pady=10)
+    tk.Frame(hrow, bg=BLOOD, width=3).pack(side="left", fill="y", padx=(0, 8))
+    hcol = tk.Frame(hrow, bg=BG_PANEL)
+    hcol.pack(side="left", fill="x", expand=True)
+    label(hcol, "仅适用当前存档，切换后无效，技能升级后显示",
+          fg=GOLD, bg=BG_PANEL, font=FONT_UI_B, anchor="w").pack(anchor="w")
+    status_label = tk.Label(hcol, text="", fg=OK, bg=BG_PANEL,
+                            font=("Microsoft YaHei UI", 9), anchor="w", justify="left")
+    status_label.pack(anchor="w")
 
-    log("说明：")
-    log("  · 现在可选择全部 %d 个血族技（12 个原生 + 37 个由 regulation 补壳启用）。" % len(ARTS))
-    log("  · 改的是存档，改前自动备份到 save-backup-skill-*（可随时恢复）。")
-    log("  · 流程：关掉游戏 → 应用替换 → 启动游戏 → 进训练场升级/重进，技能才会刷新。")
-    log("  · 游戏运行时请勿应用（会被存档覆盖）。")
-    log("  · 补壳技能可以放、有独立冷却；身体形态和图标受测试版资源限制（不会变身、图标空白）。")
-
+    pkg_box.bind("<<ComboboxSelected>>", on_pkg_selected)
+    fill_pkg_box()
     refresh()
     # 启动时静默检查一次更新（不弹窗，只更新右上角）
     try:
@@ -1142,7 +1511,7 @@ def main():
             extra = ""
             if arts:
                 extra = "  %s + %s" % (art_name(arts[0]), art_name(arts[1]))
-            print("角色 %s（userdata%s）%s  (%s)" % (char_display_name(f, pkg), slot, extra, f))
+            print("存档 %s（userdata%s）%s  (%s)" % (char_display_name(f, pkg), slot, extra, f))
         return 0
     sv = None
     if args.char:
