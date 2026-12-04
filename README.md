@@ -27,6 +27,27 @@
 
 换技能时自动备份存档到 `save-backup-skill-*`，坏了随时在工具里「恢复备份…」。
 
+## 检查更新
+
+工具**启动时会静默检查一次**新版本，结果显示在右上角：
+
+| 右上角显示 | 含义 |
+|---|---|
+| 已是最新 | 你现在用的就是最新版 |
+| 发现新版 vX.Y | 有新版本，按钮会变成「下载新版」，点一下打开 Releases 页 |
+| 检查失败 | 没网 / GitHub 被限流（不影响使用，随时可再点「检查更新」） |
+
+也可以命令行查：
+
+```bat
+python skill_swap.py --cli --check-update
+```
+
+它读的是 GitHub 最新 Release 的 tag（`https://api.github.com/repos/Lora0876/duskbloods-skill-unlock/releases/latest`），
+用 `TOOL_VERSION` 和它比大小；只做查询，不会自动下载或改你的文件。
+
+> 换新版本时：下载新 zip → 解压覆盖 → 再跑一次 `install.ps1`（`patch/` 里的数据可能也更新了）。
+
 ## 技能列表（49 个）
 
 | 类型 | 技能 |

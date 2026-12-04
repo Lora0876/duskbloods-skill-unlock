@@ -24,10 +24,15 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
-TOOL_VERSION = '1.0'
+TOOL_VERSION = '1.1'
+REPO = "Lora0876/duskbloods-skill-unlock"
+RELEASES_URL = "https://github.com/%s/releases" % REPO
+LATEST_API = "https://api.github.com/repos/%s/releases/latest" % REPO
+
 DATA_LEN = 0x100000
 MD5_LEN = 16
 
@@ -487,6 +492,58 @@ def do_set(pkg, arts_pair, global_replace=True, verbose=True):
     return changed, bk
 
 
+# ---------------------------------------------------------------- 检查更新
+def parse_version(text):
+    """'v1.1' / '1.1.0' / 'release-2.3' -> (1, 1, 0) 之类的元组。"""
+    import re
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    if not m:
+        return (0, 0, 0)
+    return tuple(int(x or 0) for x in m.groups())
+
+
+def check_update(timeout=6, verbose=False):
+    """查 GitHub 最新 Release。
+
+    返回 dict: {status, latest, url, name, note}
+      status: 'new' 有新版本 / 'latest' 已是最新 / 'offline' 没网 / 'error' 出错
+    """
+    import urllib.request
+
+    info = {"status": "error", "latest": None, "url": RELEASES_URL, "name": "", "note": ""}
+    req = urllib.request.Request(
+        LATEST_API,
+        headers={
+            "User-Agent": "duskbloods-skill-unlock/%s" % TOOL_VERSION,
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception as exc:                      # 没网 / 被墙 / 限流
+        info["status"] = "offline"
+        info["note"] = str(exc)[:120]
+        if verbose:
+            print("检查更新失败（可能是没网）：%s" % info["note"])
+        return info
+
+    tag = (data.get("tag_name") or data.get("name") or "").strip()
+    info["latest"] = tag
+    info["url"] = data.get("html_url") or RELEASES_URL
+    info["name"] = data.get("name") or ""
+    if parse_version(tag) > parse_version(TOOL_VERSION):
+        info["status"] = "new"
+    else:
+        info["status"] = "latest"
+    if verbose:
+        if info["status"] == "new":
+            print("发现新版本: %s（当前 v%s）\n  %s" % (tag, TOOL_VERSION, info["url"]))
+        else:
+            print("已是最新版本 v%s（远端最新 %s）" % (TOOL_VERSION, tag or "?"))
+    return info
+
+
 # ================================================================ GUI (Duskbloods 主题)
 #
 # 配色取自《黄昏血族》的美术方向：近黑底 / 血绯红 / 骨白 / 暗金
@@ -789,6 +846,55 @@ def run_gui():
 
         button(win, "恢复选中的备份", do_it, kind="primary").pack(pady=(0, 12))
 
+    def do_check_update(silent=False):
+        """后台线程查最新版本，回来后更新界面文字。"""
+        if not silent:
+            upd_label.configure(text="检查中…", fg=ASH)
+            upd_btn.configure(state="disabled", text="检查中…")
+            log("正在检查更新…")
+
+        def worker():
+            info = check_update()
+            try:
+                root.after(0, lambda: done(info))
+            except Exception:
+                pass
+
+        def done(info):
+            upd_btn.configure(state="normal", text="检查更新")
+            st = info["status"]
+            if st == "new":
+                upd_label.configure(text="发现新版 %s" % info["latest"], fg=GOLD)
+                upd_btn.configure(text="下载新版", command=lambda: open_release(info["url"]),
+                                  bg=BLOOD, fg=BONE, activebackground=BLOOD_HI)
+                log("★ 发现新版本 %s（当前 v%s）" % (info["latest"], TOOL_VERSION))
+                log("  %s" % info["url"])
+                if not silent:
+                    if messagebox.askyesno("发现新版本",
+                                           "发现新版本 %s（当前 v%s）。\n\n现在打开下载页吗？"
+                                           % (info["latest"], TOOL_VERSION)):
+                        open_release(info["url"])
+            elif st == "latest":
+                upd_label.configure(text="已是最新", fg=OK)
+                if not silent:
+                    log("已是最新版本 v%s（远端最新 %s）" % (TOOL_VERSION, info["latest"] or "?"))
+                    messagebox.showinfo("检查更新", "已是最新版本 v%s。\n\n远端最新：%s"
+                                        % (TOOL_VERSION, info["latest"] or "?"))
+            else:
+                upd_label.configure(text="检查失败", fg=WARN)
+                if not silent:
+                    log("检查更新失败（可能是没网或被限流）：%s" % info["note"])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_release(url):
+        import webbrowser
+        try:
+            webbrowser.open(url)
+            log("已在浏览器打开：%s" % url)
+        except Exception as exc:
+            messagebox.showinfo("打开链接", "请手动访问：\n%s\n\n(%s)" % (url, exc))
+
     def pick_pkg():
         d = filedialog.askdirectory(title="选择游戏包目录（含 local/players/rooms/user）")
         if d:
@@ -804,8 +910,19 @@ def run_gui():
     tcol = tk.Frame(head, bg=BG_DEEP)
     tcol.pack(side="left", fill="x", expand=True)
     label(tcol, "黄昏血族 · 技能替换", fg=GOLD, font=FONT_TITLE, anchor="w").pack(anchor="w")
-    label(tcol, "THE DUSKBLOODS  ·  存档血族技替换（%d 个技能可选）" % len(ARTS),
-          fg=ASH, font=("Microsoft YaHei UI", 9), anchor="w").pack(anchor="w")
+    subtitle = tk.Frame(tcol, bg=BG_DEEP)
+    subtitle.pack(anchor="w")
+    label(subtitle, "THE DUSKBLOODS  ·  存档血族技替换（%d 个技能可选）  ·  v%s"
+          % (len(ARTS), TOOL_VERSION), fg=ASH, font=("Microsoft YaHei UI", 9)).pack(side="left")
+    ver_label = label(subtitle, "", fg=GOLD, font=("Microsoft YaHei UI", 9))
+    ver_label.pack(side="left", padx=(10, 0))
+
+    head_btns = tk.Frame(head, bg=BG_DEEP)
+    head_btns.pack(side="right", padx=(10, 0))
+    upd_label = label(head_btns, "", fg=ASH, font=("Microsoft YaHei UI", 9))
+    upd_label.pack(side="left", padx=(0, 6))
+    upd_btn = button(head_btns, "检查更新", lambda: do_check_update(silent=False), kind="ghost")
+    upd_btn.pack(side="left")
     tk.Frame(root, bg=BORDER, height=1).pack(fill="x", padx=16)
 
     # 游戏包
@@ -898,6 +1015,11 @@ def run_gui():
     log("  · 补壳技能可以放、有独立冷却；身体形态和图标受测试版资源限制（不会变身、图标空白）。")
 
     refresh()
+    # 启动时静默检查一次更新（不弹窗，只更新右上角）
+    try:
+        do_check_update(silent=True)
+    except Exception:
+        pass
     try:
         root.eval("tk::PlaceWindow . center")
     except Exception:
@@ -929,6 +1051,7 @@ def main():
     ap.add_argument("--list-chars", action="store_true", help="列出角色/存档位")
     ap.add_argument("--char", default=None, help="指定角色存档位，如 userdata0000")
     ap.add_argument("--launch", action="store_true", help="应用后启动游戏")
+    ap.add_argument("--check-update", action="store_true", help="检查是否有新版本")
     ap.add_argument("--list-backups", action="store_true")
     ap.add_argument("--restore", default=None)
     args = ap.parse_args()
@@ -936,6 +1059,9 @@ def main():
     if not args.cli:
         run_gui()
         return 0
+
+    if args.check_update:
+        return 0 if check_update(verbose=True)["status"] in ("new", "latest") else 1
 
     if args.show or not (args.set or args.list_backups or args.restore or args.list_chars):
         return do_show(args.pkg)
