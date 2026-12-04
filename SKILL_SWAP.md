@@ -7,7 +7,7 @@
 
 ## 打开方式
 
-- 双击 `技能替换.cmd`
+- 双击 `skill_swap.cmd`
 - 或桌面快捷方式「技能替换」（`install.ps1` 会建）
 
 ## 原理（已实测）
@@ -68,7 +68,7 @@
 ## 恢复
 
 - 工具里点「恢复备份…」选一个备份目录；
-- 游戏数据用 `install.ps1 -Restore`（或 `还原原版.cmd`）。
+- 游戏数据用 `install.ps1 -Restore`（或 `restore.cmd`）。
 
 ## 命令行
 

@@ -62,7 +62,7 @@
 - 表规模：`EquipParamWeapon 60→134`、`TribeActionParam 13→87`、`TribeActionReinforceParam 58→400`、`TribeActionCoolTimeReductionParam 15→89`
 - 274 张表结构校验 0 问题（count / 首行偏移 / 索引升序 / 行宽 / 表尾）
 
-**字段语义**（实测，详细见 `技能替换-说明.md`）：
+**字段语义**（实测，详细见 `SKILL_SWAP.md`）：
 
 | 字段 | 含义 |
 |---|---|
@@ -78,10 +78,10 @@
 ```
 install.ps1            一键安装 / 还原
 skill_swap.py          GUI 工具（tkinter，暗色黄昏血族配色）
-技能替换.cmd           启动器（自动找 Python）
-还原原版.cmd           还原游戏数据
-技能替换-说明.md        工具说明 + 字段语义
-更新说明-v1.0.md        本版改动
+skill_swap.cmd           启动器（自动找 Python）
+restore.cmd           还原游戏数据
+SKILL_SWAP.md        工具说明 + 字段语义
+CHANGELOG-v1.0.md        本版改动
 patch/
   regulation_nt_1_0.bin     37 个技能 + id+1 别名（1 MB）
   item_nt_zhocn.msgbnd.dcx  简体技能名

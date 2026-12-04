@@ -245,7 +245,7 @@ $done = "安装完成！`n`n  · 版本：$ver`n  · 目录：$dir`n" +
         "  · 快捷方式：桌面「$shortcutName」`n`n" +
         "用法：`n  1) 关掉游戏`n  2) 双击「技能替换」→ 选两个技能 → 应用替换`n" +
         "  3) 启动游戏 → 进训练场升一级或重进 → 技能生效`n`n" +
-        "想还原：再运行一次本安装程序并加 -Restore（或双击 还原原版.cmd）。"
+        "想还原：再运行一次本安装程序并加 -Restore（或双击 restore.cmd）。"
 Say $done 'Green'
 if (-not $Test) {
   [System.Windows.Forms.MessageBox]::Show($done, '技能解锁 · 安装完成', 'OK', 'Information') | Out-Null
