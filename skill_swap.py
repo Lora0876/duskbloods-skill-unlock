@@ -1,0 +1,987 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""技能替换 —— 修改《黄昏血族》存档里角色的两个血族技。
+
+原理（已实测）：
+  · 存档文件 = 0x100000 字节数据 + 16 字节 MD5(数据)
+  · 角色技能槽结构：4×110000 + 6×(-1) + [技能1] + [技能2] + 4×110000
+  · 改完重算 MD5，进游戏到训练场升级后生效
+
+仅支持已实现的 12 个血族技（未启用技能缺数据，会失效）。
+
+用法：
+  GUI : python skill_swap.py
+  CLI : python skill_swap.py --cli --show
+        python skill_swap.py --cli --set 40600000,41800000
+        python skill_swap.py --cli --list-backups
+        python skill_swap.py --cli --restore <备份目录名>
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TOOL_VERSION = '1.0'
+DATA_LEN = 0x100000
+MD5_LEN = 16
+
+# 全部 49 个血族技（12 个原生实现 + 37 个由 regulation 补壳启用）
+ARTS = [
+    (40000000, "血刃"),
+    (40100000, "瞬身"),
+    (40200000, "维尔德的机枪"),
+    (40300000, "腿刃"),
+    (40400000, "哈比化翼"),
+    (40500000, "荆棘墙"),
+    (40600000, "恐龙化"),
+    (40700000, "内卜拉消散"),
+    (40800000, "导弹"),
+    (40900000, "隐匿之影"),
+    (41000000, "深渊潮汐"),
+    (41100000, "甲壳形态"),
+    (41200000, "智力之剑"),
+    (41300000, "延伸复苏"),
+    (41400000, "蓄雷"),
+    (41500000, "人体火箭"),
+    (41600000, "传心"),
+    (41700000, "火风暴"),
+    (41800000, "哈扬之光"),
+    (41900000, "残影反击"),
+    (42000000, "咆哮"),
+    (42100000, "喷发"),
+    (42300000, "停滞"),
+    (42400000, "陨石"),
+    (42500000, "魅惑之舞"),
+    (42600000, "玛玛·纳塔"),
+    (42700000, "斩断"),
+    (42800000, "血泡炸弹"),
+    (42900000, "强化复苏"),
+    (43100000, "群鱼召唤"),
+    (43200000, "迅庆"),
+    (43300000, "强力踏地"),
+    (43350000, "扇形踏地"),
+    (43400000, "自伤强化"),
+    (43500000, "死眼"),
+    (43600000, "蝗虫王的柱子"),
+    (43700000, "虫卷风"),
+    (43800000, "念力投掷"),
+    (43900000, "血刑柱"),
+    (44000000, "远程念力投掷"),
+    (44100000, "磁力攻击"),
+    (44200000, "护墙"),
+    (44300000, "剑舞"),
+    (44400000, "暗月"),
+    (44500000, "毒液喷射"),
+    (44600000, "为我血而癫狂"),
+    (45300000, "追踪石"),
+    (45400000, "石之光束"),
+    (45900000, "太阳光束"),
+]
+ART_NAME = dict(ARTS)
+ART_IDS = {a for a, _ in ARTS}
+
+
+def art_name(v):
+    """技能显示名：支持原生 id、以及游戏会改写成的 id+1 变体。"""
+    if v in ART_NAME:
+        return ART_NAME[v]
+    if (v - 1) in ART_NAME:
+        return ART_NAME[v - 1] + "（+1 变体）"
+    if 40_000_000 <= v < 50_000_000:
+        return "未启用 %d" % v
+    return "?"
+
+# 技能槽签名：4×110000 + 6×(-1) + a1 + a2 + 4×110000
+SIG_PREFIX = [110000] * 4 + [-1] * 6
+SIG_SUFFIX = [110000] * 4
+
+HERE = Path(__file__).resolve().parent
+CFG = HERE / "config.json"
+
+
+# ---------------------------------------------------------------- 路径探测
+def load_cfg():
+    try:
+        return json.loads(CFG.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_cfg(**kw):
+    cfg = load_cfg()
+    cfg.update({k: v for k, v in kw.items() if v is not None})
+    try:
+        CFG.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def find_package():
+    """找游戏包：训练场工具的探测 -> config -> 常见目录。"""
+    cfg = load_cfg()
+    if cfg.get("cloud_root") and Path(cfg["cloud_root"]).exists():
+        return Path(cfg["cloud_root"])
+    try:  # 复用训练场工具的探测
+        sys.path.insert(0, str(HERE / "tools"))
+        import paths  # type: ignore
+        p = paths.current_cloud()
+        if p:
+            save_cfg(cloud_root=str(p))
+            return Path(p)
+    except Exception:
+        pass
+    for base in (Path.home() / "Downloads", Path.home() / "Desktop", Path.home() / "Documents"):
+        try:
+            for p in base.glob("Duskbloods*/*"):
+                if (p / "local/players/rooms/user").is_dir():
+                    save_cfg(cloud_root=str(p))
+                    return p
+        except Exception:
+            continue
+    return None
+
+
+def list_char_saves(pkg):
+    """列出所有有数据的角色存档位：[(path, arts or None)]。"""
+    if not pkg:
+        return []
+    root = Path(pkg) / "local/players/rooms/user"
+    files = []
+    for f in root.glob("*/save/user/save/*/*/*/S______*_userdata*"):
+        sp = str(f)
+        if "save-backup" in sp or "snap" in sp.lower():
+            continue
+        parent = f.parent.name
+        if len(parent) != 16 or any(c not in "0123456789ABCDEFabcdef" for c in parent):
+            continue
+        files.append(f)
+    seen, out = set(), []
+    for f in files:
+        try:
+            st = f.stat()
+        except Exception:
+            continue
+        if st.st_size != DATA_LEN + MD5_LEN:
+            continue
+        key = (f.name, st.st_mtime)
+        try:
+            payload = f.read_bytes()[:DATA_LEN]
+        except Exception:
+            continue
+        if not any(payload):          # 全空 = 未使用的存档位
+            continue
+        _, arts = detect_arts(payload)
+        out.append((f, arts))
+    out.sort(key=lambda x: (x[0].name, str(x[0])))
+    return out
+
+
+def find_save(pkg):
+    """找 S______0000_userdata0000（取修改时间最新的；跳过备份/快照目录）。"""
+    if not pkg:
+        return None
+    root = Path(pkg) / "local/players/rooms/user"
+    cands = list(root.glob("*/save/user/save/**/S______0000_userdata0000"))
+    if not cands:
+        cands = list(root.glob("*/*/*/*/save/**/S______0000_userdata0000"))
+    # 备份目录（save-backup-*）和快照（snap*）不能当成当前存档
+    cands = [c for c in cands
+             if "save-backup" not in str(c).lower() and "snap" not in str(c).lower()]
+    if not cands:
+        return None
+    cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return cands[0]
+
+
+# ---------------------------------------------------------------- 存档读写
+def read_payload(path):
+    raw = Path(path).read_bytes()
+    if len(raw) != DATA_LEN + MD5_LEN:
+        raise ValueError("存档大小异常（%d），不是已知格式" % len(raw))
+    return raw[:DATA_LEN], raw[DATA_LEN:]
+
+
+def md5_ok(payload, digest):
+    return hashlib.md5(payload).digest() == digest
+
+
+def write_payload(path, payload):
+    Path(path).write_bytes(bytes(payload) + hashlib.md5(bytes(payload)).digest())
+
+
+def u32s(payload, off, count):
+    return [struct.unpack_from("<i", payload, off + i * 4)[0] for i in range(count)]
+
+
+def detect_slot(payload):
+    """返回技能槽偏移（两个 art id 的起始地址），找不到返回 None。"""
+    prefix = struct.pack("<10i", *SIG_PREFIX)
+    suffix = struct.pack("<4i", *SIG_SUFFIX)
+    pos = payload.find(prefix)
+    while pos >= 0:
+        a = pos + 10 * 4
+        if a + 8 + len(suffix) <= len(payload) and payload[a + 8:a + 8 + len(suffix)] == suffix:
+            v1, v2 = struct.unpack_from("<ii", payload, a)
+            if (v1 in ART_IDS or 40_000_000 <= v1 < 50_000_000) and \
+               (v2 in ART_IDS or 40_000_000 <= v2 < 50_000_000 or v2 in (0, -1)):
+                return a
+        pos = payload.find(prefix, pos + 4)
+    return None
+
+
+def detect_arts(payload):
+    a = detect_slot(payload)
+    if a is None:
+        return None, None
+    v1, v2 = struct.unpack_from("<ii", payload, a)
+    return a, (v1, v2)
+
+
+def count_occurrences(payload, art_id):
+    pat = struct.pack("<I", art_id)
+    return sum(1 for i in range(0, DATA_LEN, 4) if payload[i:i + 4] == pat)
+
+
+def replace_art(payload, old, new, only_slot=None, global_replace=True):
+    """返回替换处数。"""
+    n = 0
+    if only_slot is not None:
+        cur = struct.unpack_from("<i", payload, only_slot)[0]
+        if cur == old:
+            struct.pack_into("<i", payload, only_slot, new)
+            n += 1
+        cur2 = struct.unpack_from("<i", payload, only_slot + 4)[0]
+        if cur2 == old:
+            struct.pack_into("<i", payload, only_slot + 4, new)
+            n += 1
+    if global_replace:
+        pat = struct.pack("<I", old)
+        for i in range(0, DATA_LEN, 4):
+            if payload[i:i + 4] == pat:
+                if only_slot is not None and only_slot <= i < only_slot + 8:
+                    continue  # 上面已处理
+                struct.pack_into("<I", payload, i, new)
+                n += 1
+    return n
+
+
+# ---------------------------------------------------------------- 备份
+def save_root(path):
+    p = Path(path).resolve()
+    for _ in range(4):
+        p = p.parent
+    return p  # .../<hash>/  (包含 TID 目录的上级)
+
+
+def backup_dir_of(path):
+    # 备份放在 TID 目录的上一级，命名 save-backup-skill-*
+    tid_dir = Path(path).resolve().parent
+    return tid_dir.parent
+
+
+def make_backup(path, tag="skill"):
+    tid_dir = Path(path).resolve().parent
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dst = tid_dir.parent / ("save-backup-%s-%s" % (tag, stamp))
+    dst.mkdir(parents=True, exist_ok=True)
+    for f in tid_dir.iterdir():
+        if f.is_file() and f.name.startswith("S______"):
+            shutil.copyfile(f, dst / f.name)
+    return dst
+
+
+def list_backups(path):
+    base = Path(path).resolve().parent.parent
+    return sorted([d for d in base.glob("save-backup-*") if d.is_dir()], key=lambda d: d.name)
+
+
+def restore_backup(path, name):
+    tid_dir = Path(path).resolve().parent
+    src = tid_dir.parent / name
+    if not src.is_dir():
+        raise FileNotFoundError("备份不存在：%s" % src)
+    n = 0
+    for f in src.iterdir():
+        if f.is_file() and f.name.startswith("S______"):
+            shutil.copyfile(f, tid_dir / f.name)
+            n += 1
+    return n
+
+
+def find_launcher(pkg):
+    """找包的启动脚本。"""
+    if not pkg:
+        return None
+    base = Path(pkg)
+    for name in ("02-启动游戏.cmd", "启动游戏.cmd", "01-启动游戏.cmd"):
+        p = base / name
+        if p.exists():
+            return p
+    for p in base.glob("*启动*.cmd"):
+        return p
+    return None
+
+
+def kill_game():
+    try:
+        subprocess.run(["taskkill", "/IM", "lichii.exe", "/F"],
+                       capture_output=True, timeout=15)
+        return True
+    except Exception:
+        return False
+
+
+def launch_game(pkg):
+    p = find_launcher(pkg)
+    if not p:
+        raise FileNotFoundError("没找到游戏启动脚本（02-启动游戏.cmd）")
+    os.startfile(str(p))  # 用系统默认方式打开 .cmd
+    return p
+
+
+def game_running():
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq lichii.exe"], capture_output=True, text=True).stdout
+        return "lichii" in out.lower()
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 核心操作
+def do_show(pkg=None):
+    pkg = Path(pkg) if pkg else find_package()
+    sv = find_save(pkg)
+    if not sv:
+        print("没找到存档：请确认游戏包路径")
+        return 1
+    payload, digest = read_payload(sv)
+    a, arts = detect_arts(payload)
+    print("游戏包:", pkg)
+    print("存档:", sv)
+    print("存档大小: OK | MD5 校验:", "通过" if md5_ok(payload, digest) else "不一致")
+    if a is None:
+        print("没找到技能槽（可能还没创建角色）")
+        return 1
+    print("技能槽偏移: 0x%X" % a)
+    for i, v in enumerate(arts):
+        print("  槽位%d: %-9d %s" % (i + 1, v, art_name(v)))
+    print("\n各技能在存档中出现次数:")
+    for aid, name in ARTS:
+        print("  %-9d %-12s %d 处" % (aid, name, count_occurrences(payload, aid)))
+    return 0
+
+
+def do_set(pkg, arts_pair, global_replace=True, verbose=True):
+    pkg = Path(pkg) if pkg else find_package()
+    sv = find_save(pkg)
+    if not sv:
+        raise SystemExit("没找到存档")
+    if game_running():
+        raise SystemExit("游戏正在运行，请先关闭游戏再改存档（否则会被覆盖）")
+    payload, digest = read_payload(sv)
+    if not md5_ok(payload, digest):
+        print("警告：存档 MD5 不一致（可能已被外部修改过），继续执行")
+    offset, cur = detect_arts(payload)
+    if offset is None:
+        raise SystemExit("没找到技能槽")
+
+    targets = tuple(cur[i] if arts_pair[i] is None else arts_pair[i] for i in range(2))
+    if verbose:
+        print("当前技能:", [(v, art_name(v)) for v in cur])
+        print("目标技能:", [(v, art_name(v)) for v in targets])
+
+    if targets == cur:
+        print("没有变化")
+        return 0, None
+
+    payload = bytearray(payload)
+    changed = 0
+
+    # 存档里技能 id 存了好几份镜像记录：
+    #   · 槽位数组        offset / offset+4
+    #   · equip 条目      前面 8 字节是 key（slot1 = -2139094999, slot2 = -2139094998），共两组
+    #   · 其它列表        （已解锁列表之类，按"旧值→新值"兜底处理）
+    # 先给每个出现位置算出它属于哪个槽，再统一改，避免 A<->B 互换时互相覆盖。
+    KEY_SLOT1 = -2139094999
+    KEY_SLOT2 = -2139094998
+
+    def slot_of(pos):
+        if pos == offset:
+            return 1
+        if pos == offset + 4:
+            return 2
+        if pos >= 4:
+            key = struct.unpack_from("<i", payload, pos - 4)[0]
+            if key == KEY_SLOT1:
+                return 1
+            if key == KEY_SLOT2:
+                return 2
+        return 0        # 其它镜像（按旧值→新值兜底）
+
+    plan = {}           # pos -> new value
+    oldvals = {1: cur[0], 2: cur[1]}
+    for slot in (1, 2):
+        old = oldvals[slot]
+        if old == targets[slot - 1]:
+            continue
+        if not (40_000_000 <= old < 50_000_000):
+            continue                     # 空槽（-1/0）不做全局替换
+        pat = struct.pack("<i", old)
+        for i in range(0, DATA_LEN, 4):
+            if payload[i:i + 4] != pat:
+                continue
+            s = slot_of(i)
+            if s == slot:
+                plan[i] = targets[slot - 1]
+            elif s == 0:
+                # 兜底：只有"这个旧值只属于一个槽"时才顺带改，避免歧义
+                if cur[0] != cur[1]:
+                    plan[i] = targets[slot - 1]
+
+    if plan or targets != cur:
+        # 槽位本身一定要写
+        plan.setdefault(offset, targets[0])
+        plan.setdefault(offset + 4, targets[1])
+
+    if not global_replace:
+        # 只改槽位
+        plan = {offset: targets[0], offset + 4: targets[1]}
+
+    if not plan:
+        print("没有变化")
+        return 0, None
+
+    if verbose:
+        for slot in (1, 2):
+            if cur[slot - 1] != targets[slot - 1]:
+                print("替换 槽%d %d(%s) -> %d(%s)" % (
+                    slot, cur[slot - 1], art_name(cur[slot - 1]),
+                    targets[slot - 1], art_name(targets[slot - 1])))
+
+    # 两步走：先全部写成唯一哨兵，再写成目标值（这样 A<->B 互换不会互相吃掉）
+    sentinels = {}
+    for k, pos in enumerate(sorted(plan)):
+        sentinels[pos] = -1_000_000 - k
+    for pos, tmp in sentinels.items():
+        struct.pack_into("<i", payload, pos, tmp)
+    for pos, tmp in sentinels.items():
+        struct.pack_into("<i", payload, pos, plan[pos])
+    changed = len(plan)
+
+    # 自检：写回前确认槽位是目标值
+    check = tuple(struct.unpack_from("<ii", payload, offset))
+    if check != targets:
+        raise SystemExit("内部错误：写入后槽位是 %s，期望 %s（已放弃写入，存档未改）" % (check, targets))
+
+    bk = make_backup(sv)
+    write_payload(sv, payload)
+    if verbose:
+        print("已写入 %d 处。备份: %s" % (changed, bk))
+        print("进游戏后去训练场升级/重进，让技能刷新。")
+    return changed, bk
+
+
+# ================================================================ GUI (Duskbloods 主题)
+#
+# 配色取自《黄昏血族》的美术方向：近黑底 / 血绯红 / 骨白 / 暗金
+# （官网取不到时按游戏 UI 与宣传图的调子定；想微调只改下面这一组常量）
+BG_DEEP = "#0b0a0c"      # 主背景（近黑）
+BG_PANEL = "#141116"     # 面板
+BG_FIELD = "#1c171d"     # 输入框 / 日志
+BG_HOVER = "#241d24"
+BORDER = "#3a2a2e"       # 边框（暗血红）
+BLOOD = "#8e1b22"        # 主色：血绯红
+BLOOD_HI = "#a8242c"     # 悬停
+BLOOD_LO = "#5a1114"     # 按下
+GOLD = "#c8a055"         # 暗金（标题/强调）
+BONE = "#e9e2d4"         # 骨白（正文）
+ASH = "#9a9187"          # 灰（次要文字）
+OK = "#8fbf7a"
+WARN = "#d08a3e"
+ERR = "#c0392b"
+
+FONT_UI = ("Microsoft YaHei UI", 10)
+FONT_UI_B = ("Microsoft YaHei UI", 10, "bold")
+FONT_TITLE = ("Microsoft YaHei UI", 16, "bold")
+FONT_MONO = ("Consolas", 9)
+
+
+def _hex(rgb):
+    return "#%02x%02x%02x" % rgb
+
+
+def _mix(c1, c2, t):
+    a = tuple(int(c1[i:i + 2], 16) for i in (1, 3, 5))
+    b = tuple(int(c2[i:i + 2], 16) for i in (1, 3, 5))
+    return _hex(tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3)))
+
+
+def run_gui():
+    import tkinter as tk
+    from tkinter import ttk, messagebox, filedialog
+
+    root = tk.Tk()
+    root.title("黄昏血族 · 技能替换")
+    root.configure(bg=BG_DEEP)
+    root.geometry("880x680")
+    root.minsize(760, 560)
+    try:
+        root.tk.call("tk", "scaling", 1.25)
+    except Exception:
+        pass
+    # Windows 11：标题栏改成深色 + 与主界面同色（不支持的会静默失败）
+    try:
+        import ctypes
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        for attr in (20, 19):                      # DWMWA_USE_IMMERSIVE_DARK_MODE
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(ctypes.c_int(1)), 4)
+        cap = int(BG_DEEP[5:7], 16) | (int(BG_DEEP[3:5], 16) << 8) | (int(BG_DEEP[1:3], 16) << 16)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(   # DWMWA_CAPTION_COLOR (COLORREF = 0xBBGGRR)
+            hwnd, 35, ctypes.byref(ctypes.c_int(cap)), 4)
+        txt = int(BONE[5:7], 16) | (int(BONE[3:5], 16) << 8) | (int(BONE[1:3], 16) << 16)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(   # DWMWA_TEXT_COLOR
+            hwnd, 36, ctypes.byref(ctypes.c_int(txt)), 4)
+    except Exception:
+        pass
+    try:
+        root.option_add("*Font", FONT_UI)
+        root.option_add("*TCombobox*Listbox.background", BG_FIELD)
+        root.option_add("*TCombobox*Listbox.foreground", BONE)
+        root.option_add("*TCombobox*Listbox.selectBackground", BLOOD)
+        root.option_add("*TCombobox*Listbox.selectForeground", BONE)
+        root.option_add("*TCombobox*Listbox.font", FONT_UI)
+        root.option_add("*insertBackground", GOLD)
+    except Exception:
+        pass
+
+    # ---------------- ttk 样式
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    style.configure(".", background=BG_DEEP, foreground=BONE, fieldbackground=BG_FIELD,
+                    bordercolor=BORDER, lightcolor=BORDER, darkcolor=BG_DEEP,
+                    troughcolor=BG_PANEL, focuscolor=BLOOD, font=FONT_UI)
+    style.configure("TCombobox", fieldbackground=BG_FIELD, background=BG_PANEL,
+                    foreground=BONE, arrowcolor=GOLD, bordercolor=BORDER,
+                    lightcolor=BG_PANEL, darkcolor=BG_PANEL, padding=4)
+    style.map("TCombobox",
+              fieldbackground=[("readonly", BG_FIELD), ("disabled", BG_PANEL)],
+              foreground=[("readonly", BONE), ("disabled", ASH)],
+              background=[("active", BG_HOVER), ("readonly", BG_PANEL)],
+              bordercolor=[("focus", GOLD), ("active", GOLD)],
+              arrowcolor=[("active", BONE)])
+    style.configure("TFrame", background=BG_DEEP)
+    style.configure("Panel.TFrame", background=BG_PANEL)
+    style.configure("TLabel", background=BG_DEEP, foreground=BONE)
+    style.configure("Panel.TLabel", background=BG_PANEL, foreground=BONE)
+    style.configure("Ash.TLabel", background=BG_DEEP, foreground=ASH)
+    style.configure("Gold.TLabel", background=BG_DEEP, foreground=GOLD)
+    style.configure("Vertical.TScrollbar", background=BG_PANEL, troughcolor=BG_DEEP,
+                    arrowcolor=ASH, bordercolor=BG_DEEP)
+
+    # ---------------- 小控件工厂
+    def panel(parent, **kw):
+        f = tk.Frame(parent, bg=BG_PANEL, bd=0, highlightthickness=1,
+                     highlightbackground=BORDER, **kw)
+        return f
+
+    def label(parent, text="", fg=BONE, bg=BG_DEEP, font=FONT_UI, **kw):
+        return tk.Label(parent, text=text, fg=fg, bg=bg, font=font,
+                        activebackground=bg, activeforeground=fg, **kw)
+
+    def button(parent, text, command, kind="normal", width=None, **kw):
+        if kind == "primary":
+            bg, fg, hov = BLOOD, BONE, BLOOD_HI
+        elif kind == "ghost":
+            bg, fg, hov = BG_PANEL, ASH, BG_HOVER
+        else:
+            bg, fg, hov = BG_FIELD, BONE, BG_HOVER
+        b = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
+                      activebackground=BLOOD_LO if kind == "primary" else hov,
+                      activeforeground=BONE, relief="flat", bd=0, font=FONT_UI_B,
+                      padx=14, pady=6, cursor="hand2", highlightthickness=0,
+                      width=width, **kw)
+        b.bind("<Enter>", lambda _e: b.configure(bg=hov))
+        b.bind("<Leave>", lambda _e: b.configure(bg=bg))
+        return b
+
+    def divider(parent, pady=3):
+        tk.Frame(parent, bg=BORDER, height=1).pack(fill="x", pady=pady)
+
+    # ---------------- 状态变量
+    pkg_var = tk.StringVar(value=str(find_package() or ""))
+    info_var = tk.StringVar(value="")
+    char_var = tk.StringVar(value="")
+    char_map = {}
+    log_text = None
+
+    def log(msg):
+        log_text.configure(state="normal")
+        log_text.insert("end", msg + "\n")
+        log_text.see("end")
+        log_text.configure(state="disabled")
+
+    def current_save():
+        sel = char_var.get()
+        if sel and sel in char_map:
+            return Path(char_map[sel])
+        p = Path(pkg_var.get()) if pkg_var.get() else None
+        return find_save(p)
+
+    # ---------------- 业务逻辑（与原版一致）
+    def refresh():
+        p = pkg_var.get()
+        if p:
+            save_cfg(cloud_root=p)
+        char_map.clear()
+        char_box["values"] = []
+        try:
+            chars = list_char_saves(Path(p) if p else None)
+        except Exception:
+            chars = []
+        labels = []
+        for f, arts in chars:
+            slot = f.name.split("_userdata")[-1]
+            if arts:
+                lbl = "存档位 userdata%s — %s + %s" % (
+                    slot, art_name(arts[0]), art_name(arts[1]))
+            else:
+                lbl = "存档位 userdata%s" % slot
+            labels.append(lbl)
+            char_map[lbl] = str(f)
+        char_box["values"] = labels
+        if labels and char_var.get() not in labels:
+            char_var.set(labels[0])
+        sv = current_save()
+        if not sv:
+            info_var.set("✖ 没找到存档 —— 确认游戏包路径，或先进游戏创建角色")
+            return
+        try:
+            payload, digest = read_payload(sv)
+            a, arts = detect_arts(payload)
+        except Exception as e:
+            info_var.set("✖ 读取失败：%s" % e)
+            return
+        if a is None:
+            info_var.set("▲ 存档正常，但没找到技能槽（先进游戏创角）")
+            return
+        info_var.set("✔ 存档 %s   技能槽 0x%X   MD5 %s\n    当前技能：%s / %s" % (
+            sv.name, a,
+            "正常" if md5_ok(payload, digest) else "不一致",
+            "%d %s" % (arts[0], art_name(arts[0])),
+            "%d %s" % (arts[1], art_name(arts[1]))))
+        vals = ["%d %s" % (a_, n) for a_, n in ARTS]
+        for cb in combos:
+            cb["values"] = ["（保持不变）"] + vals
+
+    def parse_cb(text):
+        text = text.strip()
+        if not text or text.startswith("（"):
+            return None
+        try:
+            return int(text.split()[0])
+        except Exception:
+            return None
+
+    def do_apply():
+        global_replace = bool(gvar.get())
+        arts2 = [parse_cb(cb.get()) for cb in combos]
+        if arts2 == [None, None]:
+            messagebox.showinfo("技能替换", "你还没选技能。先在上面两个下拉框里挑要设置的技能。")
+            return
+        sv = current_save()
+        if not sv:
+            messagebox.showerror("技能替换", "没找到存档")
+            return
+        if game_running():
+            messagebox.showwarning("技能替换", "游戏正在运行，请先关闭游戏再改存档")
+            return
+        try:
+            changed, bk = do_set(pkg_var.get(), arts2, global_replace=global_replace, verbose=False)
+        except SystemExit as e:
+            messagebox.showerror("技能替换", str(e))
+            return
+        except Exception as e:
+            messagebox.showerror("技能替换", "失败：%s" % e)
+            return
+        log("✔ 应用完成：%d 处替换；备份 %s" % (changed, bk))
+        # 立刻回读确认，避免"改了但显示不对"
+        try:
+            payload2, _ = read_payload(sv)
+            _off2, arts2 = detect_arts(payload2)
+            if arts2:
+                log("  现在的技能：1号 = %s   2号 = %s" % (
+                    "%d %s" % (arts2[0], art_name(arts2[0])),
+                    "%d %s" % (arts2[1], art_name(arts2[1]))))
+        except Exception:
+            pass
+        log("  进游戏去训练场升一次级（或重进训练场）让技能刷新。")
+        refresh()
+
+    def do_apply_launch():
+        pkg = pkg_var.get()
+        if game_running():
+            if not messagebox.askyesno("技能替换", "游戏正在运行。\n强制关闭游戏并继续？（未保存的进度可能丢失）"):
+                return
+            kill_game()
+            time.sleep(2)
+        do_apply()
+        if not messagebox.askyesno("技能替换", "已完成替换。\n现在启动游戏吗？\n\n（进游戏后去训练场升级/重进，技能才会刷新）"):
+            return
+        try:
+            script = launch_game(pkg)
+            log("✔ 已启动游戏：%s" % script.name)
+        except Exception as e:
+            messagebox.showerror("技能替换", "启动游戏失败：%s" % e)
+
+    def do_backup():
+        sv = current_save()
+        if not sv:
+            messagebox.showerror("技能替换", "没找到存档")
+            return
+        bk = make_backup(sv)
+        log("✔ 已备份到：%s" % bk)
+
+    def do_restore():
+        sv = current_save()
+        if not sv:
+            messagebox.showerror("技能替换", "没找到存档")
+            return
+        bks = list_backups(sv)
+        if not bks:
+            messagebox.showinfo("技能替换", "没有找到备份")
+            return
+        win = tk.Toplevel(root)
+        win.title("选择要恢复的备份")
+        win.configure(bg=BG_DEEP)
+        win.geometry("560x360")
+        wrap = panel(win)
+        wrap.pack(fill="both", expand=True, padx=12, pady=12)
+        lb = tk.Listbox(wrap, font=FONT_MONO, bg=BG_FIELD, fg=BONE,
+                        selectbackground=BLOOD, selectforeground=BONE,
+                        bd=0, highlightthickness=0, activestyle="none")
+        lb.pack(fill="both", expand=True, padx=8, pady=8)
+        for d in reversed(bks):
+            lb.insert("end", d.name)
+
+        def do_it():
+            sel = lb.curselection()
+            if not sel:
+                return
+            name = lb.get(sel[0])
+            try:
+                n = restore_backup(sv, name)
+                log("✔ 已从 %s 恢复 %d 个文件" % (name, n))
+                win.destroy()
+                refresh()
+            except Exception as e:
+                messagebox.showerror("技能替换", "恢复失败：%s" % e)
+
+        button(win, "恢复选中的备份", do_it, kind="primary").pack(pady=(0, 12))
+
+    def pick_pkg():
+        d = filedialog.askdirectory(title="选择游戏包目录（含 local/players/rooms/user）")
+        if d:
+            pkg_var.set(d)
+            save_cfg(cloud_root=d)
+            refresh()
+
+    # ================= 布局 =================
+    # 顶栏
+    head = tk.Frame(root, bg=BG_DEEP)
+    head.pack(fill="x", padx=16, pady=(14, 6))
+    tk.Frame(head, bg=BLOOD, width=4, height=44).pack(side="left", padx=(0, 10))
+    tcol = tk.Frame(head, bg=BG_DEEP)
+    tcol.pack(side="left", fill="x", expand=True)
+    label(tcol, "黄昏血族 · 技能替换", fg=GOLD, font=FONT_TITLE, anchor="w").pack(anchor="w")
+    label(tcol, "THE DUSKBLOODS  ·  存档血族技替换（%d 个技能可选）" % len(ARTS),
+          fg=ASH, font=("Microsoft YaHei UI", 9), anchor="w").pack(anchor="w")
+    tk.Frame(root, bg=BORDER, height=1).pack(fill="x", padx=16)
+
+    # 游戏包
+    card1 = panel(root)
+    card1.pack(fill="x", padx=16, pady=(10, 6))
+    inner = tk.Frame(card1, bg=BG_PANEL)
+    inner.pack(fill="x", padx=12, pady=10)
+    label(inner, "游戏包", fg=ASH, bg=BG_PANEL, font=("Microsoft YaHei UI", 9)).grid(
+        row=0, column=0, sticky="w", padx=(0, 8))
+    pkg_entry = tk.Entry(inner, textvariable=pkg_var, bg=BG_FIELD, fg=BONE,
+                         insertbackground=GOLD, relief="flat", bd=0,
+                         highlightthickness=1, highlightbackground=BORDER,
+                         highlightcolor=GOLD, font=FONT_MONO)
+    pkg_entry.grid(row=0, column=1, sticky="we", ipady=5)
+    inner.columnconfigure(1, weight=1)
+    button(inner, "浏览…", pick_pkg).grid(row=0, column=2, padx=(8, 4))
+    button(inner, "重新检测", refresh, kind="ghost").grid(row=0, column=3)
+
+    # 存档位
+    card2 = panel(root)
+    card2.pack(fill="x", padx=16, pady=6)
+    inner2 = tk.Frame(card2, bg=BG_PANEL)
+    inner2.pack(fill="x", padx=12, pady=10)
+    label(inner2, "存档位", fg=ASH, bg=BG_PANEL, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 8))
+    char_box = ttk.Combobox(inner2, textvariable=char_var, width=58, state="readonly")
+    char_box.pack(side="left", fill="x", expand=True)
+    button(inner2, "刷新", refresh, kind="ghost").pack(side="left", padx=(8, 0))
+    info_lbl = tk.Label(card2, textvariable=info_var, justify="left", anchor="w",
+                        bg=BG_PANEL, fg=OK, font=FONT_MONO, wraplength=820)
+    info_lbl.pack(fill="x", padx=12, pady=(0, 8))
+
+    # 技能选择
+    card3 = panel(root)
+    card3.pack(fill="x", padx=16, pady=6)
+    label(card3, "选择要设置的技能", fg=GOLD, bg=BG_PANEL, font=FONT_UI_B).pack(
+        anchor="w", padx=12, pady=(10, 2))
+    label(card3, "只改你选的那几个；不改就留「（保持不变）」", fg=ASH, bg=BG_PANEL,
+          font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=12)
+    grid = tk.Frame(card3, bg=BG_PANEL)
+    grid.pack(fill="x", padx=12, pady=(6, 10))
+    combos = []
+    for i in range(2):
+        label(grid, "技能 %d" % (i + 1), fg=BONE, bg=BG_PANEL).grid(
+            row=i, column=0, sticky="w", pady=4)
+        cb = ttk.Combobox(grid, width=40, state="readonly",
+                          values=["（保持不变）"] + ["%d %s" % (a_, n) for a_, n in ARTS])
+        cb.set("（保持不变）")
+        cb.grid(row=i, column=1, sticky="w", padx=(10, 0), pady=4)
+        combos.append(cb)
+    grid.columnconfigure(2, weight=1)
+
+    gvar = tk.IntVar(value=1)
+    chk = tk.Checkbutton(card3, text="同时替换存档里其他相同记录（推荐，已实测稳定）",
+                         variable=gvar, bg=BG_PANEL, fg=BONE, selectcolor=BG_FIELD,
+                         activebackground=BG_PANEL, activeforeground=GOLD,
+                         highlightthickness=0, bd=0, font=FONT_UI)
+    chk.pack(anchor="w", padx=12, pady=(0, 10))
+
+    # 按钮行
+    btns = tk.Frame(root, bg=BG_DEEP)
+    btns.pack(fill="x", padx=16, pady=(4, 8))
+    button(btns, "应用替换", do_apply, kind="primary").pack(side="left")
+    button(btns, "应用并进入游戏", do_apply_launch, kind="primary").pack(side="left", padx=8)
+    button(btns, "备份存档", do_backup, kind="ghost").pack(side="left", padx=(8, 0))
+    button(btns, "恢复备份…", do_restore, kind="ghost").pack(side="left", padx=8)
+
+    # 日志
+    logf = panel(root)
+    logf.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+    label(logf, "日志 / 说明", fg=GOLD, bg=BG_PANEL, font=FONT_UI_B).pack(
+        anchor="w", padx=12, pady=(10, 4))
+    text_wrap = tk.Frame(logf, bg=BG_PANEL)
+    text_wrap.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+    sb = ttk.Scrollbar(text_wrap, orient="vertical")
+    sb.pack(side="right", fill="y")
+    log_text = tk.Text(text_wrap, height=9, state="disabled", font=FONT_MONO,
+                       bg=BG_FIELD, fg=BONE, insertbackground=GOLD, bd=0,
+                       highlightthickness=1, highlightbackground=BORDER,
+                       selectbackground=BLOOD, yscrollcommand=sb.set, wrap="word")
+    log_text.pack(side="left", fill="both", expand=True)
+    sb.configure(command=log_text.yview)
+    log_text.tag_configure("gold", foreground=GOLD)
+    log_text.tag_configure("ash", foreground=ASH)
+
+    log("说明：")
+    log("  · 现在可选择全部 %d 个血族技（12 个原生 + 37 个由 regulation 补壳启用）。" % len(ARTS))
+    log("  · 改的是存档，改前自动备份到 save-backup-skill-*（可随时恢复）。")
+    log("  · 流程：关掉游戏 → 应用替换 → 启动游戏 → 进训练场升级/重进，技能才会刷新。")
+    log("  · 游戏运行时请勿应用（会被存档覆盖）。")
+    log("  · 补壳技能可以放、有独立冷却；身体形态和图标受测试版资源限制（不会变身、图标空白）。")
+
+    refresh()
+    try:
+        root.eval("tk::PlaceWindow . center")
+    except Exception:
+        pass
+    root.mainloop()
+
+
+# ---------------------------------------------------------------- CLI
+def main():
+    # 兼容 --set -1,41800000 这种以 - 开头的值
+    argv = list(sys.argv[1:])
+    fixed = []
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--set", "--restore") and i + 1 < len(argv) and argv[i + 1].startswith("-") \
+                and argv[i + 1] != "--":
+            fixed.append(argv[i] + "=" + argv[i + 1])
+            i += 2
+        else:
+            fixed.append(argv[i])
+            i += 1
+    sys.argv = [sys.argv[0]] + fixed
+    ap = argparse.ArgumentParser(description="技能替换（黄昏血族存档血族技互换）")
+    ap.add_argument("--cli", action="store_true")
+    ap.add_argument("--pkg", default=None)
+    ap.add_argument("--show", action="store_true")
+    ap.add_argument("--set", default=None, help="两个技能 id，逗号分隔；-1 表示不变")
+    ap.add_argument("--no-global", action="store_true", help="只改技能槽，不全局替换")
+    ap.add_argument("--list-chars", action="store_true", help="列出角色/存档位")
+    ap.add_argument("--char", default=None, help="指定角色存档位，如 userdata0000")
+    ap.add_argument("--launch", action="store_true", help="应用后启动游戏")
+    ap.add_argument("--list-backups", action="store_true")
+    ap.add_argument("--restore", default=None)
+    args = ap.parse_args()
+
+    if not args.cli:
+        run_gui()
+        return 0
+
+    if args.show or not (args.set or args.list_backups or args.restore or args.list_chars):
+        return do_show(args.pkg)
+    pkg = Path(args.pkg) if args.pkg else find_package()
+    if args.list_chars:
+        for f, arts in list_char_saves(pkg):
+            slot = f.name.split("_userdata")[-1]
+            extra = ""
+            if arts:
+                extra = "  %s + %s" % (art_name(arts[0]), art_name(arts[1]))
+            print("存档位 userdata%s%s  (%s)" % (slot, extra, f))
+        return 0
+    sv = None
+    if args.char:
+        for f, _arts in list_char_saves(pkg):
+            if args.char in f.name:
+                sv = f
+                break
+        if sv is None:
+            raise SystemExit("没找到角色存档位：%s（用 --list-chars 查看）" % args.char)
+    else:
+        sv = find_save(pkg)
+    if not sv:
+        raise SystemExit("没找到存档")
+    if args.list_backups:
+        for d in list_backups(sv):
+            print(d.name)
+        return 0
+    if args.restore:
+        n = restore_backup(sv, args.restore)
+        print("已恢复 %d 个文件" % n)
+        return 0
+    pair = []
+    for tok in args.set.split(","):
+        tok = tok.strip()
+        pair.append(None if tok in ("-1", "0", "") else int(tok))
+    for v in pair:
+        if v is not None and v not in ART_IDS:
+            raise SystemExit("不支持技能 id：%s（只能用已实现的 12 个）" % v)
+    do_set(args.pkg, pair, global_replace=not args.no_global)
+    if args.launch:
+        pkg = Path(args.pkg) if args.pkg else find_package()
+        script = launch_game(pkg)
+        print("已启动游戏：", script)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)
