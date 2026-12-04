@@ -28,7 +28,7 @@ import threading
 import time
 from pathlib import Path
 
-TOOL_VERSION = '1.4'
+TOOL_VERSION = '1.5'
 REPO = "Lora0876/duskbloods-skill-unlock"
 
 # 原生就有的 12 个血族技（其余 37 个需要装补丁才有数据）
@@ -738,6 +738,7 @@ def do_show(pkg=None):
 
 
 def do_set(pkg, arts_pair, global_replace=True, verbose=True):
+    # global_replace 仅为兼容旧调用保留，已不再影响行为（永远是「只改槽位记录」）
     pkg = Path(pkg) if pkg else find_package()
     sv = find_save(pkg)
     if not sv:
@@ -849,10 +850,6 @@ def do_set(pkg, arts_pair, global_replace=True, verbose=True):
         # 槽位本身一定要写
         plan.setdefault(offset, targets[0])
         plan.setdefault(offset + 4, targets[1])
-
-    if not global_replace:
-        # 只改槽位
-        plan = {offset: targets[0], offset + 4: targets[1]}
 
     if not plan:
         print("没有变化")
