@@ -1,0 +1,11 @@
+# Windows 脚本必须 CRLF，否则 cmd.exe 解析会错位
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+
+# 文本按 LF 存
+*.md    text eol=lf
+*.py    text eol=lf
+*.json  text eol=lf
+
+# 游戏数据是二进制，别做换行/编码转换
+patch/* binary
