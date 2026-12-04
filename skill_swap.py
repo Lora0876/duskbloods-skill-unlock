@@ -28,7 +28,7 @@ import threading
 import time
 from pathlib import Path
 
-TOOL_VERSION = '1.1'
+TOOL_VERSION = '1.2'
 REPO = "Lora0876/duskbloods-skill-unlock"
 RELEASES_URL = "https://github.com/%s/releases" % REPO
 LATEST_API = "https://api.github.com/repos/%s/releases/latest" % REPO
@@ -105,6 +105,79 @@ def art_name(v):
 # 技能槽签名：4×110000 + 6×(-1) + a1 + a2 + 4×110000
 SIG_PREFIX = [110000] * 4 + [-1] * 6
 SIG_SUFFIX = [110000] * 4
+
+# ---------------------------------------------------------------- 角色名
+_PROFILE_NAME_CACHE = {}
+
+
+def _decode_pname(raw):
+    if not raw:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except Exception:
+        try:
+            text = raw.decode("gbk")
+        except Exception:
+            return None
+    text = text.strip()
+    if not (1 <= len(text) <= 32):
+        return None
+    if not all(c.isprintable() for c in text):
+        return None
+    low = text.lower()
+    if any(k in low for k in ("yuzu_", "savedata", "settings", "avatars", ".dat", ".bin", "http", "\\")):
+        return None
+    return text
+
+
+def read_profile_name(pkg):
+    """读 Switch 用户档案昵称（游戏里显示的角色名就是它）。
+
+    nand/system/save/8000000000000010/su/avators/profiles.dat
+    实测布局：0x10 用户ID / 0x30 u32 / 0x38 UTF-8 昵称（NUL 结尾）
+    """
+    if not pkg:
+        return None
+    key = str(pkg)
+    if key in _PROFILE_NAME_CACHE:
+        return _PROFILE_NAME_CACHE[key]
+    found = None
+    try:
+        root = Path(pkg) / "local/players/rooms/user"
+        for p in root.glob("*/nand/system/save/8000000000000010/su/avators/profiles.dat"):
+            try:
+                data = p.read_bytes()
+            except Exception:
+                continue
+            for off in (0x38, 0x30, 0x40):
+                if off + 2 <= len(data):
+                    found = _decode_pname(data[off:off + 64].split(b"\x00")[0])
+                    if found:
+                        break
+            if not found:
+                import re as _re
+                best = None
+                for m in _re.finditer(rb"[\x20-\x7e\xc2-\xf4][\x20-\x7e\x80-\xbf]{1,40}", data):
+                    cand = _decode_pname(m.group())
+                    if cand and (best is None or len(cand) > len(best)):
+                        best = cand
+                found = best
+            if found:
+                break
+    except Exception:
+        found = None
+    _PROFILE_NAME_CACHE[key] = found
+    return found
+
+
+def char_display_name(save_path, pkg=None):
+    """角色的显示名：优先存档内名字 -> Switch 档案昵称 -> 角色 userdataXXXX。"""
+    slot = Path(save_path).name.split("_userdata")[-1]
+    name = read_profile_name(pkg)
+    if name:
+        return name
+    return "角色 %s" % slot
 
 HERE = Path(__file__).resolve().parent
 CFG = HERE / "config.json"
@@ -709,11 +782,8 @@ def run_gui():
         labels = []
         for f, arts in chars:
             slot = f.name.split("_userdata")[-1]
-            if arts:
-                lbl = "存档位 userdata%s — %s + %s" % (
-                    slot, art_name(arts[0]), art_name(arts[1]))
-            else:
-                lbl = "存档位 userdata%s" % slot
+            nm = char_display_name(f, Path(p) if p else None)
+            lbl = nm if len(chars) == 1 else "%s（userdata%s）" % (nm, slot)
             labels.append(lbl)
             char_map[lbl] = str(f)
         char_box["values"] = labels
@@ -732,8 +802,8 @@ def run_gui():
         if a is None:
             info_var.set("▲ 存档正常，但没找到技能槽（先进游戏创角）")
             return
-        info_var.set("✔ 存档 %s   技能槽 0x%X   MD5 %s\n    当前技能：%s / %s" % (
-            sv.name, a,
+        info_var.set("✔ 角色 %s   存档 %s   技能槽 0x%X   MD5 %s\n    当前技能：%s / %s" % (
+            char_display_name(sv, Path(p) if p else None), sv.name, a,
             "正常" if md5_ok(payload, digest) else "不一致",
             "%d %s" % (arts[0], art_name(arts[0])),
             "%d %s" % (arts[1], art_name(arts[1]))))
@@ -946,7 +1016,7 @@ def run_gui():
     card2.pack(fill="x", padx=16, pady=6)
     inner2 = tk.Frame(card2, bg=BG_PANEL)
     inner2.pack(fill="x", padx=12, pady=10)
-    label(inner2, "存档位", fg=ASH, bg=BG_PANEL, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 8))
+    label(inner2, "角色", fg=ASH, bg=BG_PANEL, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 8))
     char_box = ttk.Combobox(inner2, textvariable=char_var, width=58, state="readonly")
     char_box.pack(side="left", fill="x", expand=True)
     button(inner2, "刷新", refresh, kind="ghost").pack(side="left", padx=(8, 0))
@@ -1072,7 +1142,7 @@ def main():
             extra = ""
             if arts:
                 extra = "  %s + %s" % (art_name(arts[0]), art_name(arts[1]))
-            print("存档位 userdata%s%s  (%s)" % (slot, extra, f))
+            print("角色 %s（userdata%s）%s  (%s)" % (char_display_name(f, pkg), slot, extra, f))
         return 0
     sv = None
     if args.char:
